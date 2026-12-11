@@ -6,3 +6,6 @@ openpyxl
 xlrd
 pdfplumber
 plotly
+openai
+pydantic
+python-dotenv

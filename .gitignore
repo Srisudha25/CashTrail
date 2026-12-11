@@ -1,0 +1,7 @@
+.env
+cashtrail.db
+llm_log.jsonl
+labels.csv
+predictions.csv
+__pycache__/
+.venv/

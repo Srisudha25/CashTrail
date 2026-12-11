@@ -14,7 +14,9 @@ import numpy as np
 import pandas as pd
 from sklearn.ensemble import IsolationForest
 
-SUPPORTED_TYPES = ["csv", "tsv", "txt", "xlsx", "xls", "json", "pdf"]
+import cashtrail_india as india
+
+SUPPORTED_TYPES = ["csv", "tsv", "txt", "xlsx", "xls", "json"]  # PDF off until tested on real bank PDFs
 
 # Risk score weights (sum to 1). If Isolation Forest can't run (too little data),
 # its weight is redistributed to the other two.
@@ -132,17 +134,27 @@ def load_tables(filename: str, data: bytes):
     """Return a list of (label, DataFrame) found in the uploaded file."""
     ext = filename.rsplit(".", 1)[-1].lower()
     tables = []
+    if ext not in SUPPORTED_TYPES:
+        raise ValueError(f"Unsupported file type .{ext}. Use CSV, TSV, TXT, Excel or JSON.")
+    if not data.strip():
+        raise ValueError("This file is empty.")
 
     if ext in ("csv", "txt"):
         tables.append(("Table 1", _promote_header(_read_text_table(data))))
     elif ext == "tsv":
         tables.append(("Table 1", _promote_header(_read_text_table(data, sep="\t"))))
     elif ext in ("xlsx", "xls"):
-        sheets = pd.read_excel(io.BytesIO(data), sheet_name=None, header=None, dtype=str)
+        try:
+            sheets = pd.read_excel(io.BytesIO(data), sheet_name=None, header=None, dtype=str)
+        except Exception as x:
+            raise ValueError("This Excel file is damaged, or isn't really an Excel file.") from x
         for name, raw in sheets.items():
             tables.append((f"Sheet: {name}", _promote_header(raw)))
     elif ext == "json":
-        obj = json.loads(data.decode("utf-8-sig"))
+        try:
+            obj = json.loads(data.decode("utf-8-sig"))
+        except ValueError as x:
+            raise ValueError("This isn't valid JSON.") from x
         records = obj
         if isinstance(obj, dict):
             lists = [v for v in obj.values() if isinstance(v, list) and v and isinstance(v[0], dict)]
@@ -242,22 +254,33 @@ def build_transactions(df: pd.DataFrame, mapping: dict):
 
     desc_raw = df[mapping["desc"]].astype(str) if mapping.get("desc") else pd.Series("", index=df.index)
     masked = desc_raw.map(mask_text)
-    merchant = masked.map(extract_merchant)
+    parsed = [india.parse_narration(d) for d in desc_raw]
+    merchant = pd.Series([mask_text(p[1]) for p in parsed], index=df.index)
 
     tx = pd.DataFrame({
         "date": dates,
         "description": masked,
         "merchant": merchant,
         "amount": out,
+        "raw": masked,
+        "channel": [p[0] for p in parsed],
+        "party": [p[2] for p in parsed],
     })
     tx["category"] = [categorise(m, d) for m, d in zip(tx["merchant"], tx["description"])]
 
+    tx.loc[(tx["party"] == "person") & (tx["category"] == "Other"), "category"] = "Transfers to people"
+    if dates.notna().sum() == 0:
+        raise ValueError(f"Column '{mapping['date']}' has no readable dates. Change it under 'Column mapping'.")
+    if _to_number(df[mapping.get("debit") or mapping["amount"]]).notna().sum() == 0:
+        raise ValueError("The chosen amount column has no numbers. Change it under 'Column mapping'.")
     before = len(tx)
     tx = tx[tx["date"].notna() & tx["amount"].notna() & (tx["amount"] > 0)]
     dropped = before - len(tx)
     if dropped:
         notes.append(f"{dropped} rows were skipped (income, or missing date/amount).")
     tx = tx.sort_values("date").reset_index(drop=True)
+    if tx.empty:
+        raise ValueError("No expense rows found. Check the date and debit columns under 'Column mapping'.")
     return tx, notes
 
 
@@ -378,11 +401,14 @@ def _recurring_label(tx: pd.DataFrame) -> pd.Series:
     return label
 
 
-def run_detection(tx: pd.DataFrame):
+def run_detection(tx: pd.DataFrame, income=None):
     """Return (scored transactions, info dict)."""
     tx = tx.copy()
     iqr_s, iqr_r = _iqr_detector(tx)
-    iso_s, iso_r, iso_ran = _isolation_forest_detector(tx)
+    pattern = _recurring_label(tx)
+    s, r, iso_ran = _isolation_forest_detector(tx[pattern == ""])
+    iso_s = s.reindex(tx.index, fill_value=0.0)
+    iso_r = r.reindex(tx.index, fill_value="")
     rule_s, rule_r = _rule_detector(tx)
 
     w = dict(WEIGHTS)
@@ -395,13 +421,14 @@ def run_detection(tx: pd.DataFrame):
     tx["iso_score"] = (iso_s * 100).round(1)
     tx["rule_score"] = (rule_s * 100).round(1)
     tx["risk_score"] = (100 * (w["iqr"] * iqr_s + w["iso"] * iso_s + w["rules"] * rule_s)).round(1)
+    tx["why_flagged"] = pd.concat([iqr_r, iso_r, rule_r], axis=1).apply(
+        lambda r: "; ".join(x for x in r if x), axis=1)
+    info_note = india.adjust_scores(tx, income if income is not None else pd.DataFrame())
     tx["risk_level"] = np.select(
         [tx["risk_score"] >= HIGH_CUTOFF, tx["risk_score"] >= MEDIUM_CUTOFF], ["High", "Medium"], default="Low"
     )
-    reasons = pd.concat([iqr_r, iso_r, rule_r], axis=1)
-    tx["why_flagged"] = reasons.apply(lambda r: "; ".join(x for x in r if x), axis=1)
-    tx["pattern"] = _recurring_label(tx)
-    info = {"weights": w, "isolation_forest_ran": iso_ran}
+    tx["pattern"] = pattern
+    info = {"weights": w, "isolation_forest_ran": iso_ran, "context": info_note}
     return tx, info
 
 
@@ -426,7 +453,7 @@ def merchant_summary(scored: pd.DataFrame) -> pd.DataFrame:
 # ----------------------------------------------------------------------------
 def extract_income(df: pd.DataFrame, mapping: dict) -> pd.DataFrame:
     """Return rows of money coming in (date, amount). Empty if it can't be determined."""
-    empty = pd.DataFrame({"date": pd.to_datetime([]), "amount": []})
+    empty = pd.DataFrame({"date": pd.to_datetime([]), "amount": [], "party": []})
     if not mapping.get("date"):
         return empty
     dates = _to_date(df[mapping["date"]])
@@ -443,8 +470,14 @@ def extract_income(df: pd.DataFrame, mapping: dict) -> pd.DataFrame:
             return empty
     else:
         return empty
-    out = pd.DataFrame({"date": dates, "amount": inc})
-    return out[out["date"].notna() & (out["amount"] > 0)].reset_index(drop=True)
+    desc = df[mapping["desc"]].astype(str) if mapping.get("desc") else pd.Series("", index=df.index)
+    out = pd.DataFrame({"date": dates, "amount": inc, "party": [india.parse_narration(d)[2] for d in desc],
+                        "refund": desc.str.contains(india.REFUND)})
+    out = out[out["date"].notna() & (out["amount"] > 0)]
+    refunds = out.loc[out["refund"], "amount"].sum()
+    out = out[~out["refund"]].reset_index(drop=True)
+    out.attrs["refunds"] = float(refunds)
+    return out
 
 
 # ----------------------------------------------------------------------------
@@ -483,19 +516,24 @@ def weekday_summary(scored: pd.DataFrame) -> pd.DataFrame:
     return pd.DataFrame({"day": days, "total_spend": g["sum"].values, "transactions": g["size"].values})
 
 
-def category_mom(scored: pd.DataFrame):
+def category_mom(scored: pd.DataFrame, end=None):
     """Latest month vs the month before, by category. Returns (table, latest, previous) or (None, None, None)."""
     months = sorted(_month_label(scored["date"]).unique())
     if len(months) < 2:
         return None, None, None
     cur, prev = months[-1], months[-2]
+    end = end or scored["date"].max()
+    labels = (cur, prev)
+    if end.day < end.days_in_month:  # partial month: compare the same days of both
+        scored = scored[scored["date"].dt.day <= end.day]
+        labels = (f"{cur} (days 1-{end.day})", f"{prev} (days 1-{end.day})")
     piv = scored.assign(month=_month_label(scored["date"])).pivot_table(
         index="category", columns="month", values="amount", aggfunc="sum", fill_value=0.0)
     tbl = pd.DataFrame({"previous": piv.get(prev, 0.0), "latest": piv.get(cur, 0.0)})
     tbl["change"] = tbl["latest"] - tbl["previous"]
     tbl["change_%"] = np.where(tbl["previous"] > 0, 100 * tbl["change"] / tbl["previous"].replace(0, np.nan), np.nan)
     tbl = tbl.round(1).sort_values("change", key=lambda s: s.abs(), ascending=False).reset_index()
-    return tbl, cur, prev
+    return tbl, *labels
 
 
 def recurring_table(scored: pd.DataFrame) -> pd.DataFrame:
@@ -512,7 +550,7 @@ def recurring_table(scored: pd.DataFrame) -> pd.DataFrame:
     return out.sort_values("typical_amount", ascending=False).reset_index()
 
 
-def build_insights(scored, monthly, cats, income) -> list:
+def build_insights(scored, monthly, cats, income, end=None) -> list:
     total = scored["amount"].sum()
     notes = []
     top = cats.iloc[0]
@@ -520,12 +558,13 @@ def build_insights(scored, monthly, cats, income) -> list:
                  f"({top['share_%']:.0f}% of all spending).")
     if len(monthly) >= 2:
         cur, prev = monthly.iloc[-1], monthly.iloc[-2]
-        if prev["spend"] > 0:
+        end = end or scored["date"].max()
+        if prev["spend"] > 0 and end.day == end.days_in_month:
             ch = 100 * (cur["spend"] - prev["spend"]) / prev["spend"]
             word = "up" if ch >= 0 else "down"
             notes.append(f"Spending in **{cur['month']}** is {word} {abs(ch):.0f}% vs {prev['month']} "
                          f"(₹{cur['spend']:,.0f} vs ₹{prev['spend']:,.0f}).")
-        tbl, c, p = category_mom(scored)
+        tbl, c, p = category_mom(scored, end)
         if tbl is not None and (tbl["change"] > 0).any():
             r = tbl[tbl["change"] > 0].iloc[0]
             notes.append(f"Biggest increase in {c}: **{r['category']}** (+₹{r['change']:,.0f} vs {p}).")

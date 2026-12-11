@@ -2,7 +2,10 @@ import pandas as pd
 import plotly.express as px
 import streamlit as st
 
+import cashtrail_budget_ui as budget_ui
+import cashtrail_india as india
 from cashtrail_engine import (
+    _to_date,
     HIGH_CUTOFF, MEDIUM_CUTOFF, SUPPORTED_TYPES,
     build_insights, build_report_xlsx, build_transactions, category_mom, category_summary,
     detect_columns, extract_income, load_tables, merchant_summary, monthly_summary,
@@ -20,11 +23,11 @@ st.subheader("1. Upload your transaction record")
 uploaded = st.file_uploader(
     "Drop a bank statement here",
     type=SUPPORTED_TYPES,
-    help="CSV, TSV, XLSX/XLS, JSON or text-based PDF",
+    help="CSV, TSV, TXT, XLSX/XLS or JSON",
 )
 
 if uploaded is None:
-    st.info("Upload a statement to begin. Supported formats: CSV, Excel, JSON and text-based PDF.")
+    st.info("Upload a statement to begin. Supported formats: CSV, Excel and JSON.")
     a, b, c = st.columns(3)
     a.markdown("**Understand**  \nMonthly trends, category and merchant breakdowns, income vs spending.")
     b.markdown("**Detect**  \nIQR, Isolation Forest and rule checks combine into a 0–100 risk score per transaction.")
@@ -66,7 +69,27 @@ if len(tx) < 10:
     st.warning("Fewer than 10 expense rows were found. Results will be unreliable.")
 
 income = extract_income(raw, mapping)
-scored, info = run_detection(tx)
+end = _to_date(raw[mapping["date"]]).max()
+
+with st.expander("Raw strings → clean merchants"):
+    st.dataframe(tx[["raw", "channel", "merchant", "party", "category"]].drop_duplicates("raw"),
+                 hide_index=True, width="stretch")
+
+with st.expander("Split payments: did you pay for friends?"):
+    st.caption("Tick the payment. Enter what you'll be repaid, or leave blank if all of it comes back.")
+    pick = tx[["date", "merchant", "amount"]].assign(
+        hint=india.split_hints(tx, income), paid_for_friends=False, repaid=float("nan"))
+    edited = st.data_editor(pick, hide_index=True, width="stretch", disabled=["date", "merchant", "amount", "hint"],
+                            key=f"split_{uploaded.name}_{uploaded.size}_{label}_{mapping}")
+tx["paid_for_friends"], tx["repaid"] = edited["paid_for_friends"], edited["repaid"]
+tx, income = india.apply_splits(tx, income)
+if tx.empty:
+    st.warning("Every payment is marked as repaid, so there is nothing to analyse.")
+    st.stop()
+if income.attrs.get("refunds"):
+    st.caption(f"ℹ️ ₹{income.attrs['refunds']:,.0f} of refunds/reversals left out of money in.")
+scored, info = run_detection(tx, income)
+st.caption(f"ℹ️ {info['context']}")
 if not info["isolation_forest_ran"]:
     st.warning("Fewer than 30 transactions: Isolation Forest was skipped and its weight moved to IQR and rules.")
 
@@ -74,7 +97,7 @@ monthly = monthly_summary(scored, income)
 cats = category_summary(scored)
 merchants = merchant_summary(scored)
 recurring = recurring_table(scored)
-insights = build_insights(scored, monthly, cats, income)
+insights = build_insights(scored, monthly, cats, income, end)
 has_income = "income" in monthly.columns and monthly["income"].sum() > 0
 
 st.success(f"Analysed {len(scored):,} transactions from {scored['date'].min():%d %b %Y} "
@@ -167,7 +190,7 @@ with tab_dash:
     st.divider()
     d1, d2 = st.columns(2)
     with d1:
-        mom, cur, prev = category_mom(scored)
+        mom, cur, prev = category_mom(scored, end)
         st.markdown(f"##### What changed: {cur} vs {prev}" if mom is not None else "##### Month-on-month change")
         if mom is None:
             st.caption("Needs at least two months of data.")
@@ -195,7 +218,7 @@ with tab_tx:
     view["date"] = view["date"].dt.strftime("%d %b %Y")
     view["risk_level"] = view["risk_level"].map(ICON)
     view = view[["date", "merchant", "category", "amount", "iqr_score", "iso_score", "rule_score",
-                 "risk_score", "risk_level", "why_flagged", "pattern"]]
+                 "base_score", "adjustment", "risk_score", "risk_level", "why_flagged", "pattern"]]
     st.dataframe(
         view, hide_index=True, width="stretch",
         column_config={
@@ -236,7 +259,10 @@ where each detector outputs a value between 0 and 1.
 **Bands:** 🔴 High ≥ {HIGH_CUTOFF}, 🟠 Medium ≥ {MEDIUM_CUTOFF}, 🟢 Low below that.
 Because weights are split across three detectors, a High score generally means at least two detectors agree.
 
-**Recurring payments** are tagged for information only and do not raise the score.
+**Recurring payments** are exempt from the Isolation Forest (IQR and rules still apply).
+
+**Context:** discretionary scores are multiplied by 0.80 near festivals, or 0.85 after payday if your own spending
+really rises then. Never for duplicates or same-day bursts. These factors are defaults, not tuned.
 
 ⚠️ A high score means "worth a look", not "wrong". Rent, EMIs and planned one-off purchases can legitimately score high.
 """)
@@ -254,5 +280,6 @@ with b1:
 with b2:
     plan_clicked = st.button("🧮 Plan a budget", width="stretch")
 if plan_clicked:
-    st.info("🚧 **Budget planning is under construction.** Coming soon: a personalised budget built from "
-            "this analysis, shaped around the things you don't want to cut.")
+    st.session_state.show_budget = True
+if st.session_state.get("show_budget"):
+    budget_ui.render(scored, income, end)
