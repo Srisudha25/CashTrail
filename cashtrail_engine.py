@@ -16,7 +16,7 @@ from sklearn.ensemble import IsolationForest
 
 import cashtrail_india as india
 
-SUPPORTED_TYPES = ["csv", "tsv", "txt", "xlsx", "xls", "json"]  # PDF off until tested on real bank PDFs
+SUPPORTED_TYPES = ["csv", "tsv", "txt", "xlsx", "xls", "json", "pdf"]
 
 # Risk score weights (sum to 1). If Isolation Forest can't run (too little data),
 # its weight is redistributed to the other two.
@@ -130,6 +130,112 @@ def _read_text_table(data: bytes, sep=None) -> pd.DataFrame:
     raise ValueError("Could not decode the file as text.")
 
 
+
+def _ocr_pdf_to_table(data: bytes) -> pd.DataFrame:
+    """
+    Best-effort OCR fallback for scanned bank statements.
+
+    OCR is inherently less reliable than a digital PDF table. This parser expects
+    transaction rows to begin with a date and have debit/credit amounts near the
+    end of the line. Review the imported rows before using the results.
+    """
+    try:
+        import fitz  # PyMuPDF
+        import pytesseract
+        from PIL import Image
+    except ImportError as e:
+        raise ValueError(
+            "Scanned-PDF OCR needs PyMuPDF, pytesseract and Pillow. "
+            "Run: python -m pip install pymupdf pytesseract pillow"
+        ) from e
+
+    date_rx = re.compile(
+        r"^(\d{1,2}[/-]\d{1,2}[/-]\d{2,4}|\d{4}[/-]\d{1,2}[/-]\d{1,2})\b"
+    )
+    amount_rx = re.compile(r"(?<![A-Za-z])\(?-?\d[\d,]*\.\d{2}\)?")
+    records = []
+
+    try:
+        doc = fitz.open(stream=data, filetype="pdf")
+        for page in doc:
+            pix = page.get_pixmap(matrix=fitz.Matrix(2, 2), alpha=False)
+            image = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
+            page_text = pytesseract.image_to_string(image, config="--psm 6")
+            for raw_line in page_text.splitlines():
+                line = re.sub(r"\s+", " ", raw_line).strip()
+                date_match = date_rx.match(line)
+                if not date_match:
+                    continue
+
+                date_text = date_match.group(1)
+                remainder = line[date_match.end():].strip(" -|")
+                amounts = list(amount_rx.finditer(remainder))
+                if not amounts:
+                    continue
+
+                # Remove amount tokens from narration, retaining the transaction text.
+                description = remainder[:amounts[0].start()].strip(" -|")
+                values = []
+                for match in amounts:
+                    token = match.group(0).replace(",", "")
+                    negative = token.startswith("-") or (token.startswith("(") and token.endswith(")"))
+                    token = token.strip("()")
+                    try:
+                        value = abs(float(token))
+                        values.append(-value if negative else value)
+                    except ValueError:
+                        pass
+
+                if not values:
+                    continue
+
+                upper = line.upper()
+                debit = 0.0
+                credit = 0.0
+                # Common bank statement layout: withdrawal, deposit, balance.
+                if len(values) >= 3:
+                    debit_value, credit_value = values[-3], values[-2]
+                    debit = abs(debit_value) if debit_value else 0.0
+                    credit = abs(credit_value) if credit_value else 0.0
+                elif len(values) == 2:
+                    txn_value = abs(values[0])
+                    if values[0] < 0 or re.search(r"\b(DR|DEBIT|WITHDRAWAL)\b", upper):
+                        debit = txn_value
+                    elif re.search(r"\b(CR|CREDIT|DEPOSIT)\b", upper):
+                        credit = txn_value
+                    else:
+                        # Without a debit/credit marker, don't guess whether this is income.
+                        continue
+                else:
+                    txn_value = abs(values[0])
+                    if values[0] < 0 or re.search(r"\b(DR|DEBIT|WITHDRAWAL)\b", upper):
+                        debit = txn_value
+                    elif re.search(r"\b(CR|CREDIT|DEPOSIT)\b", upper):
+                        credit = txn_value
+                    else:
+                        continue
+
+                records.append({
+                    "Date": date_text,
+                    "Description": description or "OCR transaction",
+                    "Debit": debit if debit > 0 else None,
+                    "Credit": credit if credit > 0 else None,
+                })
+        doc.close()
+    except Exception as e:
+        raise ValueError(
+            "Could not OCR this PDF. Check that Tesseract OCR is installed and "
+            "the PDF is readable."
+        ) from e
+
+    if not records:
+        raise ValueError(
+            "OCR ran, but no transaction rows could be confidently recognised. "
+            "Try a clearer PDF or export the statement as CSV/Excel."
+        )
+    return pd.DataFrame(records)
+
+
 def load_tables(filename: str, data: bytes):
     """Return a list of (label, DataFrame) found in the uploaded file."""
     ext = filename.rsplit(".", 1)[-1].lower()
@@ -161,21 +267,27 @@ def load_tables(filename: str, data: bytes):
             records = lists[0] if lists else [obj]
         tables.append(("JSON records", pd.json_normalize(records).astype(str)))
     elif ext == "pdf":
+        # Prefer embedded digital tables; use OCR only when no table is extractable.
         try:
             import pdfplumber
         except ImportError as e:
             raise ValueError("PDF support needs `pip install pdfplumber`.") from e
         rows = []
-        with pdfplumber.open(io.BytesIO(data)) as pdf:
-            for page in pdf.pages:
-                for table in page.extract_tables():
-                    rows.extend(table)
-        if not rows:
-            raise ValueError("No tables found in this PDF (scanned PDFs need OCR, which isn't enabled).")
-        df = _promote_header(pd.DataFrame(rows))
-        first_col = df.columns[0]
-        df = df[df[first_col].astype(str).str.strip().str.lower() != str(first_col).strip().lower()]
-        tables.append(("PDF tables", df.reset_index(drop=True)))
+        try:
+            with pdfplumber.open(io.BytesIO(data)) as pdf:
+                for page in pdf.pages:
+                    for table in page.extract_tables():
+                        rows.extend(table)
+        except Exception:
+            rows = []
+
+        if rows:
+            df = _promote_header(pd.DataFrame(rows))
+            first_col = df.columns[0]
+            df = df[df[first_col].astype(str).str.strip().str.lower() != str(first_col).strip().lower()]
+            tables.append(("PDF tables", df.reset_index(drop=True)))
+        else:
+            tables.append(("PDF OCR (review rows)", _ocr_pdf_to_table(data)))
     else:
         raise ValueError(f"Unsupported file type: .{ext}")
 

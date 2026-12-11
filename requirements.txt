@@ -9,3 +9,7 @@ plotly
 openai
 pydantic
 python-dotenv
+pytest
+pytesseract
+PyMuPDF
+Pillow
