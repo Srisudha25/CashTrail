@@ -1,6 +1,6 @@
 import pandas as pd
 import pytest
-import cashtrail_budget as B
+import cashtrail_budget as B  
 
 
 def test_budget_reserves_essentials_debt_and_buffer():

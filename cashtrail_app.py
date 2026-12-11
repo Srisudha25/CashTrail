@@ -13,6 +13,10 @@ from cashtrail_engine import (
 )
 
 st.set_page_config(page_title="CashTrail", page_icon="💸", layout="wide")
+from cashtrail_state import init_state, render_notice, render_privacy_panel
+from cashtrail_debt_ui import render_debt_planner
+init_state()
+render_notice()
 
 st.title("💸 CashTrail")
 st.caption("See where your money went, spot unusual spending, and get a risk score for every transaction. "
@@ -283,3 +287,7 @@ if plan_clicked:
     st.session_state.show_budget = True
 if st.session_state.get("show_budget"):
     budget_ui.render(scored, income, end)
+
+st.divider()
+render_debt_planner()
+render_privacy_panel()
