@@ -306,8 +306,12 @@ def build(spend, income, goal, months, protected=None, **kwargs):
     )
 
 
-def propose_change(current_plan, changes, spend, income):
-    """Create a before/after proposal. This function never saves anything."""
+def propose_change(current_plan, changes, spend, income, new_income=None):
+    """Create a before/after proposal. This function never saves anything.
+
+    new_income (optional) previews an income change such as a salary hike:
+    "before" uses income, "after" uses new_income.
+    """
     allowed_fields = {
         "goal",
         "months",
@@ -327,7 +331,8 @@ def propose_change(current_plan, changes, spend, income):
     proposed_plan.update(changes)
 
     before = generate_budget(spend, income, **current_plan)
-    after = generate_budget(spend, income, **proposed_plan)
+    after_income = income if new_income is None else new_income
+    after = generate_budget(spend, after_income, **proposed_plan)
 
     before_budgets = {
         row["category"]: row["budget"] for row in before["rows"]
@@ -354,6 +359,8 @@ def propose_change(current_plan, changes, spend, income):
         "shortfall": after["shortfall"],
         "options": after["options"],
         "budget": after,
+        "income_before": round(float(income), 2),
+        "income_after": round(float(after_income), 2),
     }
 
 

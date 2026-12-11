@@ -1,7 +1,25 @@
+# secrets
 .env
-cashtrail.db
+.env.*
+!.env.example
+.streamlit/secrets.toml
+
+# local data: never commit real bank data or logs
+*.db
+*.sqlite
+*.sqlite3
+logs/
 llm_log.jsonl
+uploads/
+statements/
 labels.csv
 predictions.csv
+kat_eval_results.csv
+
+# python
 __pycache__/
+*.pyc
+.pytest_cache/
 .venv/
+venv/
+.DS_Store

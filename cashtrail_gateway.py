@@ -21,7 +21,14 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-DEFAULT_MODEL = os.getenv("CASHTRAIL_MODEL", "gpt-4o-mini")
+try:  # read .env as soon as the gateway loads, so model/provider settings apply everywhere
+    from dotenv import load_dotenv
+    load_dotenv()
+except ImportError:
+    pass
+
+GROQ_BASE_URL = "https://api.groq.com/openai/v1"
+DEFAULT_MODEL = os.getenv("CASHTRAIL_MODEL", "gpt-4o-mini")  # kept for older imports
 LOG_PATH = Path(os.getenv("CASHTRAIL_LLM_LOG", "logs/llm_payloads.jsonl"))
 LOG_ENABLED = os.getenv("CASHTRAIL_LLM_LOG_ENABLED", "1") != "0"
 MAX_DESCRIPTION_CHARS = 80
@@ -212,6 +219,29 @@ def delete_user_logs(user_id: str) -> int:
     return len(lines) - len(keep)
 
 
+# ---------- provider settings (OpenAI or Groq; both speak the OpenAI API) ----------
+def provider_settings() -> dict:
+    """Which key, address and model to use, from .env.
+    GROQ_API_KEY (or an OPENAI_API_KEY starting with gsk_) -> Groq. Otherwise OpenAI.
+    CASHTRAIL_LLM_BASE_URL overrides the address for any other OpenAI-compatible provider."""
+    groq_key = os.getenv("GROQ_API_KEY", "").strip()
+    openai_key = os.getenv("OPENAI_API_KEY", "").strip()
+    is_groq = bool(groq_key) or openai_key.startswith("gsk_")
+    key = groq_key or openai_key
+    base_url = os.getenv("CASHTRAIL_LLM_BASE_URL", "").strip() or (GROQ_BASE_URL if is_groq else None)
+    model = os.getenv("CASHTRAIL_MODEL", "").strip() or ("openai/gpt-oss-120b" if is_groq else "gpt-4o-mini")
+    return {"provider": "groq" if is_groq else "openai", "key": key, "base_url": base_url, "model": model}
+
+
+def has_api_key() -> bool:
+    try:
+        from dotenv import load_dotenv
+        load_dotenv()
+    except ImportError:
+        pass
+    return bool(provider_settings()["key"])
+
+
 # ---------- the one call ----------
 _client = None
 
@@ -224,11 +254,11 @@ def _get_client():
             load_dotenv()
         except ImportError:
             pass
-        key = os.getenv("OPENAI_API_KEY")
-        if not key:
-            raise LLMGatewayError("The AI assistant isn't set up: OPENAI_API_KEY is missing from .env.")
+        cfg = provider_settings()
+        if not cfg["key"]:
+            raise LLMGatewayError("The AI assistant isn't set up: add GROQ_API_KEY (or OPENAI_API_KEY) to .env.")
         from openai import OpenAI
-        _client = OpenAI(api_key=key, timeout=30.0, max_retries=1)
+        _client = OpenAI(api_key=cfg["key"], base_url=cfg["base_url"], timeout=30.0, max_retries=2)
     return _client
 
 
@@ -240,7 +270,7 @@ def chat_completion(*, user_id: str, messages: list, tools: list | None = None,
     Person 4 can show a friendly fallback instead of a crash.
     """
     masked = mask_messages(messages)
-    model = model or DEFAULT_MODEL
+    model = model or provider_settings()["model"]
     req = {"model": model, "messages": masked, **kwargs}
     if tools:
         req["tools"] = tools
@@ -258,8 +288,20 @@ def chat_completion(*, user_id: str, messages: list, tools: list | None = None,
     except Exception as e:  # timeouts, rate limits, network, bad request
         _log({**entry, "error": f"{type(e).__name__}: {e}"[:300]})
         name = type(e).__name__.lower()
-        msg = ("The AI assistant took too long to answer. Please try again." if "timeout" in name
-               else "The AI assistant is unavailable right now. Your budget and data are unchanged.")
+        detail = str(e).lower()
+        if "timeout" in name:
+            msg = "The AI assistant took too long to answer. Please try again."
+        elif "ratelimit" in name and ("quota" in detail or "credit" in detail):
+            msg = ("The AI account has run out of credit. Add credit with your AI provider, or switch the key "
+                   "in .env. Your budget and data are unchanged.")
+        elif "ratelimit" in name:
+            msg = "Too many requests right now (free-tier limit). Wait a minute and try again."
+        elif "authentication" in name or "permissiondenied" in name:
+            msg = "The AI key in .env was rejected. Check GROQ_API_KEY / OPENAI_API_KEY and restart the app."
+        elif "notfound" in name:
+            msg = "The AI model name in .env wasn't found. Check CASHTRAIL_MODEL."
+        else:
+            msg = "The AI assistant is unavailable right now. Your budget and data are unchanged."
         raise LLMGatewayError(msg) from e
     try:
         choice = resp.choices[0].message

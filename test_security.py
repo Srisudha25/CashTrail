@@ -126,7 +126,7 @@ def test_gateway_masks_before_sending_and_logs(tmp_path, monkeypatch):
     assert "tools" not in fc.sent
     log = gw.read_payload_log("alice")
     assert len(log) == 1 and log[0]["response"]["content"] == "ok"
-    assert "alice" not in (tmp_path / "log.jsonl").read_text()
+    assert "alice" not in (tmp_path / "log.jsonl").read_text(encoding="utf-8")
     assert gw.delete_user_logs("alice") == 1 and gw.read_payload_log("alice") == []
 
 
@@ -143,8 +143,9 @@ def test_gateway_turns_errors_into_friendly_message(tmp_path, monkeypatch):
 def test_missing_key_message(monkeypatch):
     monkeypatch.setattr(gw, "_client", None)
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("GROQ_API_KEY", raising=False)
     monkeypatch.setitem(__import__("sys").modules, "dotenv", None)  # don't read a real .env
-    with pytest.raises(gw.LLMGatewayError, match="OPENAI_API_KEY"):
+    with pytest.raises(gw.LLMGatewayError, match="GROQ_API_KEY"):
         gw._get_client()
 
 
@@ -282,3 +283,43 @@ def test_budget_chat_friendly_message_on_failure(tmp_path, monkeypatch):
     ctx = {"scored": pd.DataFrame({"merchant": []}), "spend": {}, "income": 0, "plan": {}}
     reply = chat_mod.chat([{"role": "user", "content": "hi"}], ctx, client=FakeClient(fail=RuntimeError("down")))
     assert "unavailable" in reply
+
+
+# ---------- provider switch: OpenAI or Groq ----------
+@pytest.mark.parametrize("env, provider, base, model", [
+    ({"OPENAI_API_KEY": "sk-test"}, "openai", None, "gpt-4o-mini"),
+    ({"GROQ_API_KEY": "gsk_test"}, "groq", gw.GROQ_BASE_URL, "openai/gpt-oss-120b"),
+    ({"OPENAI_API_KEY": "gsk_pasted_in_wrong_line"}, "groq", gw.GROQ_BASE_URL, "openai/gpt-oss-120b"),
+    ({"GROQ_API_KEY": "gsk_test", "CASHTRAIL_MODEL": "openai/gpt-oss-120b"}, "groq", gw.GROQ_BASE_URL,
+     "openai/gpt-oss-120b"),
+    ({"OPENAI_API_KEY": "x", "CASHTRAIL_LLM_BASE_URL": "http://localhost:1234/v1"}, "openai",
+     "http://localhost:1234/v1", "gpt-4o-mini"),
+])
+def test_provider_settings(monkeypatch, env, provider, base, model):
+    for k in ("OPENAI_API_KEY", "GROQ_API_KEY", "CASHTRAIL_MODEL", "CASHTRAIL_LLM_BASE_URL"):
+        monkeypatch.delenv(k, raising=False)
+    for k, v in env.items():
+        monkeypatch.setenv(k, v)
+    cfg = gw.provider_settings()
+    assert (cfg["provider"], cfg["base_url"], cfg["model"]) == (provider, base, model)
+
+
+def test_model_from_env_is_used_at_call_time(tmp_path, monkeypatch):
+    monkeypatch.setattr(gw, "LOG_PATH", tmp_path / "log.jsonl")
+    monkeypatch.setenv("CASHTRAIL_MODEL", "openai/gpt-oss-120b")
+    fc = FakeClient()
+    gw.chat_completion(user_id="a", messages=[{"role": "user", "content": "hi"}], client=fc)
+    assert fc.sent["model"] == "openai/gpt-oss-120b"
+
+
+@pytest.mark.parametrize("exc_name, text, expect", [
+    ("RateLimitError", "insufficient_quota credits", "run out of credit"),
+    ("RateLimitError", "tokens per minute", "free-tier limit"),
+    ("AuthenticationError", "invalid api key", "rejected"),
+    ("NotFoundError", "model not found", "CASHTRAIL_MODEL"),
+])
+def test_friendly_provider_errors(tmp_path, monkeypatch, exc_name, text, expect):
+    monkeypatch.setattr(gw, "LOG_PATH", tmp_path / "log.jsonl")
+    err = type(exc_name, (Exception,), {})(text)
+    with pytest.raises(gw.LLMGatewayError, match=expect):
+        gw.chat_completion(user_id="a", messages=[{"role": "user", "content": "hi"}], client=FakeClient(fail=err))

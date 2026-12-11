@@ -209,6 +209,11 @@ def load_chat(user_id, limit: int = 200, db_path=None) -> list[dict]:
     return [dict(r) for r in rows]
 
 
+def clear_chat(user_id, db_path=None) -> int:
+    with connect(db_path) as c:
+        return c.execute("DELETE FROM chat_history WHERE user_id = ?", (_uid(user_id),)).rowcount
+
+
 # ---------- delete my data ----------
 def delete_user_data(user_id, db_path=None) -> dict[str, int]:
     uid = _uid(user_id)

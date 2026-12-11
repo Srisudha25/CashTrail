@@ -12,11 +12,23 @@ from cashtrail_engine import (
     recurring_table, run_detection, weekday_summary,
 )
 
-st.set_page_config(page_title="CashTrail", page_icon="💸", layout="wide")
+st.set_page_config(page_title="CashTrail", page_icon="💸", layout="wide", initial_sidebar_state="expanded")
 from cashtrail_state import init_state, render_notice, render_privacy_panel
 from cashtrail_debt_ui import render_debt_planner
+from cashtrail_kat_ui import render_kat
+
 init_state()
 render_notice()
+
+
+def finish(data=None):
+    """End every run the same way: debt planner, privacy panel, and Kat in the sidebar.
+    Used instead of st.stop() so Kat is on screen for the whole session."""
+    st.divider()
+    render_debt_planner()
+    render_privacy_panel()
+    render_kat(data)
+    st.stop()
 
 st.title("💸 CashTrail")
 st.caption("See where your money went, spot unusual spending, and get a risk score for every transaction. "
@@ -36,13 +48,14 @@ if uploaded is None:
     a.markdown("**Understand**  \nMonthly trends, category and merchant breakdowns, income vs spending.")
     b.markdown("**Detect**  \nIQR, Isolation Forest and rule checks combine into a 0–100 risk score per transaction.")
     c.markdown("**Act**  \nDownload a full report, then plan a budget around what you found.")
-    st.stop()
+    st.caption("💬 Kat, your money assistant, is in the sidebar from the start. Ask anything, any time.")
+    finish(None)
 
 try:
     tables = load_tables(uploaded.name, uploaded.getvalue())
 except Exception as e:
     st.error(f"Couldn't read this file: {e}")
-    st.stop()
+    finish(None)
 
 label = tables[0][0]
 if len(tables) > 1:
@@ -66,7 +79,7 @@ try:
     tx, notes = build_transactions(raw, mapping)
 except Exception as e:
     st.error(str(e))
-    st.stop()
+    finish(None)
 for n in notes:
     st.caption(f"ℹ️ {n}")
 if len(tx) < 10:
@@ -89,7 +102,7 @@ tx["paid_for_friends"], tx["repaid"] = edited["paid_for_friends"], edited["repai
 tx, income = india.apply_splits(tx, income)
 if tx.empty:
     st.warning("Every payment is marked as repaid, so there is nothing to analyse.")
-    st.stop()
+    finish(None)
 if income.attrs.get("refunds"):
     st.caption(f"ℹ️ ₹{income.attrs['refunds']:,.0f} of refunds/reversals left out of money in.")
 scored, info = run_detection(tx, income)
@@ -288,6 +301,5 @@ if plan_clicked:
 if st.session_state.get("show_budget"):
     budget_ui.render(scored, income, end)
 
-st.divider()
-render_debt_planner()
-render_privacy_panel()
+spend, kat_income, kat_plan, _ = budget_ui.budget_context(scored, income, end)
+finish({"scored": scored, "spend": spend, "income": kat_income, "plan": kat_plan, "insights": insights})
